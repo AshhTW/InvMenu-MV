@@ -11,6 +11,7 @@ final class PlayerSession{
 
 	public ?PlayerWindowDispatcher $dispatcher = null;
 	public ?InvMenuInfo $current = null;
+	public ?LegacyWindowReopener $legacy_reopener = null;
 
 	public function __construct(
 		readonly public Player $player,
@@ -21,6 +22,8 @@ final class PlayerSession{
 	 * @internal
 	 */
 	public function finalize() : void{
+		$this->legacy_reopener?->finalize();
+		$this->legacy_reopener = null;
 		$this->network->finalize();
 		$this->dispatcher?->finalize(); // dispatcher finalized first, it has authority to nullify current
 		$this->dispatcher = null;

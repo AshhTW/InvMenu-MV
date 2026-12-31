@@ -14,6 +14,9 @@ use pocketmine\event\server\DataPacketDecodeEvent;
 use pocketmine\event\server\DataPacketReceiveEvent;
 use pocketmine\event\server\DataPacketSendEvent;
 use pocketmine\inventory\transaction\action\SlotChangeAction;
+use muqsit\invmenu\session\LegacyWindowReopener;
+use pocketmine\network\mcpe\NetworkSession;
+use pocketmine\network\mcpe\protocol\ClientboundPacket;
 use pocketmine\network\mcpe\protocol\ContainerClosePacket;
 use pocketmine\network\mcpe\protocol\ItemStackRequestPacket;
 use pocketmine\network\mcpe\protocol\ItemStackResponsePacket;
@@ -35,7 +38,94 @@ final class InvMenuEventHandler implements Listener{
 
 	/** @var array<int, int> */
 	private array $closing_vcs = [];
-	
+
+	private bool $resending_legacy_close = false;
+
+	private function handleLegacyClose(DataPacketSendEvent $event) : void{
+		if($event->isCancelled() || $this->resending_legacy_close){
+			return;
+		}
+		$packets = $event->getPackets();
+		$has_server_close = false;
+		foreach($packets as $packet){
+			if($packet instanceof ContainerClosePacket && $packet->server){
+				$has_server_close = true;
+				break;
+			}
+		}
+		if(!$has_server_close){
+			return;
+		}
+
+		$deliveries = [];
+		$changed = false;
+		foreach($event->getTargets() as $target){
+			$filtered = $this->filterLegacyClosePackets($target, $packets);
+			$changed = $changed || $filtered !== $packets;
+			$deliveries[] = [$target, $filtered];
+		}
+		if(!$changed){
+			return;
+		}
+		if(count($deliveries) === 1){
+			$filtered = $deliveries[0][1];
+			if($filtered === []){
+				$event->cancel();
+			}else{
+				$event->setPackets($filtered);
+			}
+			return;
+		}
+
+		// A shared broadcast cannot omit a packet for only one recipient.
+		$event->cancel();
+		$this->resending_legacy_close = true;
+		try{
+			foreach($deliveries as [$target, $filtered]){
+				foreach($filtered as $packet){
+					$target->sendDataPacket($packet);
+				}
+			}
+		}finally{
+			$this->resending_legacy_close = false;
+		}
+	}
+
+	/**
+	 * My multi-version core can crash 1.16.0/1.16.20 clients when sending ContainerClosePacket,
+	 * so skip it when the server closes an InvMenu.
+	 *
+	 * @param ClientboundPacket[] $packets
+	 * @return ClientboundPacket[]
+	 */
+	private function filterLegacyClosePackets(NetworkSession $target, array $packets) : array{
+		if(!method_exists($target, 'getProtocolId')){
+			return $packets;
+		}
+		$protocol = $target->getProtocolId();
+		if($protocol !== 407 && $protocol !== 408){
+			return $packets;
+		}
+		$player = $target->getPlayer();
+		if($player === null){
+			return $packets;
+		}
+		$current = $this->player_manager->getNullable($player)?->current;
+		if($current === null || $player->getCurrentWindow() !== $current->menu->getInventory()){
+			return $packets;
+		}
+		// The core has already untracked this inventory when it sends the close.
+		$window_id = $target->getInvManager()?->getCurrentWindowId();
+		$filtered = [];
+		foreach($packets as $packet){
+			if($packet instanceof ContainerClosePacket && $packet->server && $packet->windowId === $window_id){
+				continue;
+			}
+			$filtered[] = $packet;
+		}
+		return $filtered;
+	}
+
 	public function __construct(
 		readonly private PlayerManager $player_manager
 	){
@@ -50,6 +140,7 @@ final class InvMenuEventHandler implements Listener{
 	public function onDataPacketDecode(DataPacketDecodeEvent $event) : void{
 		static $packets = [
 			NetworkStackLatencyPacket::NETWORK_ID => true,
+			ContainerClosePacket::NETWORK_ID => true,
 			VirtualContainerClosePacket::NETWORK_ID => true
 		];
 		if(isset($packets[$event->getPacketId()])){
@@ -130,6 +221,10 @@ final class InvMenuEventHandler implements Listener{
 					}
 				}
 			}elseif($packet instanceof ContainerClosePacket){
+				if($packet->server){
+					$this->handleLegacyClose($event);
+					if($event->isCancelled()) return;
+				}
 				$targets = $event->getTargets();
 				if(count($targets) !== 1){
 					break;
@@ -164,10 +259,14 @@ final class InvMenuEventHandler implements Listener{
 			$session->dispatcher->finalize();
 			return;
 		}
+		$internal_reopen = $session->legacy_reopener?->isReopening($current) ?? false;
+		$session->legacy_reopener?->cancelQueued();
 		$current->graphic->remove($player);
 		$session->current = null;
 		$session->network->wait(PlayerNetwork::DELAY_TYPE_ANIMATION_WAIT, static fn($success) => false);
-		$current->menu->onClose($player);
+		if(!$internal_reopen){
+			$current->menu->onClose($player);
+		}
 	}
 
 	/**
@@ -198,11 +297,13 @@ final class InvMenuEventHandler implements Listener{
 
 		$inventory = $current->menu->getInventory();
 		$network_stack_callbacks = [];
+		$interacted = false;
 		foreach($transaction->getActions() as $action){
 			if(!($action instanceof SlotChangeAction) || $action->getInventory() !== $inventory){
 				continue;
 			}
 
+			$interacted = true;
 			$result = $current->menu->handleInventoryTransaction($player, $action->getSourceItem(), $action->getTargetItem(), $action, $transaction);
 			$network_stack_callback = $result->post_transaction_callback;
 			if($network_stack_callback !== null){
@@ -214,15 +315,28 @@ final class InvMenuEventHandler implements Listener{
 			}
 		}
 
+		$reopener = null;
+		if($interacted && LegacyWindowReopener::supportsProtocol($player->getNetworkSession()->getProtocolId())){
+			$cursor = $player->getCursorInventory();
+			foreach($transaction->getActions() as $action){
+				if($action instanceof SlotChangeAction && $action->getInventory() === $cursor && !$action->getSourceItem()->equalsExact($action->getTargetItem())){
+					$reopener = $player_instance->legacy_reopener ??= new LegacyWindowReopener($player_instance);
+					break;
+				}
+			}
+		}
 		if(count($network_stack_callbacks) > 0){
-			$player_instance->network->wait(PlayerNetwork::DELAY_TYPE_ANIMATION_WAIT, static function(bool $success) use($player, $network_stack_callbacks) : bool{
+			$player_instance->network->wait(PlayerNetwork::DELAY_TYPE_ANIMATION_WAIT, static function(bool $success) use($player, $network_stack_callbacks, $reopener, $current) : bool{
 				if($success){
 					foreach($network_stack_callbacks as $callback){
 						$callback($player);
 					}
+					$reopener?->queue($current);
 				}
 				return false;
 			});
+		}else{
+			$reopener?->queue($current);
 		}
 	}
 }

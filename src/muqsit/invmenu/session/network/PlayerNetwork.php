@@ -5,20 +5,23 @@ declare(strict_types=1);
 namespace muqsit\invmenu\session\network;
 
 use Closure;
+use muqsit\invmenu\InvMenuHandler;
 use muqsit\invmenu\session\network\handler\PlayerNetworkHandler;
 use pocketmine\network\mcpe\NetworkSession;
-use pocketmine\network\mcpe\protocol\NetworkStackLatencyPacket;
 use pocketmine\network\mcpe\protocol\ProtocolInfo;
+use pocketmine\network\mcpe\protocol\NetworkStackLatencyPacket;
+use pocketmine\scheduler\ClosureTask;
+use pocketmine\scheduler\TaskHandler;
 use SplQueue;
-use function method_exists;
 
 final class PlayerNetwork{
 
 	public const DELAY_TYPE_ANIMATION_WAIT = 0;
 	public const DELAY_TYPE_OPERATION = 1;
+	private const LEGACY_ACK_TIMEOUT_TICKS = 20;
 
 	private ?NetworkStackLatencyEntry $current = null;
-
+	private ?TaskHandler $legacy_ack_timeout = null;
 	/** @var SplQueue<NetworkStackLatencyEntry> */
 	private SplQueue $queue;
 
@@ -34,10 +37,16 @@ final class PlayerNetwork{
 	}
 
 	public function dropPending() : void{
-		foreach($this->queue as $entry){
-			($entry->then)(false);
+		$this->legacy_ack_timeout?->cancel();
+		$this->legacy_ack_timeout = null;
+		while(!$this->queue->isEmpty()){
+			$entry = $this->queue->dequeue();
+			try{
+				($entry->then)(false);
+			}catch(\Throwable $error){
+				InvMenuHandler::getRegistrant()->getLogger()->logException($error);
+			}
 		}
-		$this->queue = new SplQueue();
 		$this->setCurrent(null);
 	}
 
@@ -46,9 +55,7 @@ final class PlayerNetwork{
 	 * @param Closure(bool) : bool $then
 	 */
 	public function wait(int $type, Closure $then) : void{
-		// @phpstan-ignore function.alreadyNarrowedType
-		$protocol_id = method_exists($this->network_session, "getProtocolId") ? $this->network_session->getProtocolId() : ProtocolInfo::CURRENT_PROTOCOL;
-		$entry = $this->handler->createNetworkStackLatencyEntry($then, $protocol_id);
+		$entry = $this->handler->createNetworkStackLatencyEntry($then, $this->network_session->getProtocolId());
 		if($this->current !== null){
 			$this->queue->enqueue($entry);
 		}else{
@@ -61,7 +68,7 @@ final class PlayerNetwork{
 	 *
 	 * @param self::DELAY_TYPE_* $type
 	 * @param int $wait_ms
-	 * @param Closure(bool) : void $then
+	 * @param Closure(bool) : bool $then
 	 */
 	public function waitUntil(int $type, int $wait_ms, Closure $then) : void{
 		if($wait_ms <= 0 && $this->queue->isEmpty()){
@@ -87,14 +94,31 @@ final class PlayerNetwork{
 	}
 
 	private function setCurrent(?NetworkStackLatencyEntry $entry) : void{
+		$this->legacy_ack_timeout?->cancel();
+		$this->legacy_ack_timeout = null;
+
 		if($this->current !== null){
 			$this->processCurrent(false);
 		}
 
 		$this->current = $entry;
 		if($entry !== null){
-			if($this->network_session->sendDataPacket(NetworkStackLatencyPacket::create($entry->network_timestamp, true))){
+			try{
+				$sent = $this->network_session->sendDataPacket(NetworkStackLatencyPacket::create($entry->network_timestamp, true));
+			}catch(\Throwable $error){
+				InvMenuHandler::getRegistrant()->getLogger()->logException($error);
+				$sent = false;
+			}
+			if($sent){
 				$entry->sent_at = microtime(true) * 1000;
+				if($this->network_session->getProtocolId() <= ProtocolInfo::PROTOCOL_1_20_0){
+					$this->legacy_ack_timeout = InvMenuHandler::getRegistrant()->getScheduler()->scheduleDelayedTask(new ClosureTask(function() use($entry) : void{
+						// Legacy clients can occasionally miss latency ACKs. Don't let one missed ACK permanently stall the queue.
+						if($this->current === $entry){
+							$this->processCurrent(true);
+						}
+					}), self::LEGACY_ACK_TIMEOUT_TICKS);
+				}
 			}else{
 				$this->processCurrent(false);
 			}
@@ -103,8 +127,16 @@ final class PlayerNetwork{
 
 	private function processCurrent(bool $success) : void{
 		if($this->current !== null){
+			$this->legacy_ack_timeout?->cancel();
+			$this->legacy_ack_timeout = null;
+
 			$current = $this->current;
-			$repeat = ($current->then)($success);
+			try{
+				$repeat = ($current->then)($success);
+			}catch(\Throwable $error){
+				InvMenuHandler::getRegistrant()->getLogger()->logException($error);
+				$repeat = false;
+			}
 			$this->current = null;
 			if($repeat && $success){
 				$this->setCurrent($current);
@@ -115,7 +147,7 @@ final class PlayerNetwork{
 	}
 
 	public function notify(int $timestamp) : void{
-		if($this->current !== null && $timestamp === $this->current->timestamp){
+		if($this->current !== null && ($timestamp === $this->current->timestamp || $timestamp === $this->current->alternate_timestamp)){
 			$this->processCurrent(true);
 		}
 	}

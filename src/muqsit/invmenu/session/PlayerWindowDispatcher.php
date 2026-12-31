@@ -38,8 +38,16 @@ final class PlayerWindowDispatcher{
 			if($this->result !== null){
 				return;
 			}
-			$success = $success && $this->registerContainerOpenCallbacks();
-			$success = $success && $this->info->graphic->sendInventory($this->session->player, $this->info->menu->getInventory());
+			try{
+				$success = $success && $this->registerContainerOpenCallbacks();
+				$success = $success && $this->info->graphic->sendInventory($this->session->player, $this->info->menu->getInventory());
+			}catch(\Throwable $error){
+				InvMenuHandler::getRegistrant()->getLogger()->logException($error);
+				$success = false;
+			}
+			if($this->result !== null){
+				return;
+			}
 			if($success){
 				$this->session->current = $this->info;
 			}else{
@@ -111,9 +119,9 @@ final class PlayerWindowDispatcher{
 		if(!$result){
 			if($this->session->current === $this->info){
 				$this->session->current = null;
-				if($player->getCurrentWindow() === $this->info->menu->getInventory()){
-					$player->removeCurrentWindow();
-				}
+			}
+			if($player->getCurrentWindow() === $this->info->menu->getInventory()){
+				$player->removeCurrentWindow();
 			}
 			if($player->isConnected()){
 				$this->info->graphic->remove($player);

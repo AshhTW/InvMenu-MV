@@ -13,7 +13,7 @@ final class NetworkStackLatencyEntry{
 	readonly public Closure $then;
 	public float $sent_at = 0.0;
 
-	public function __construct(int $timestamp, Closure $then, ?int $network_timestamp = null){
+	public function __construct(int $timestamp, Closure $then, ?int $network_timestamp = null, public readonly ?int $alternate_timestamp = null){
 		$this->timestamp = $timestamp;
 		$this->then = $then;
 		$this->network_timestamp = $network_timestamp ?? $timestamp;

@@ -19,6 +19,11 @@ final class PlayerNetworkHandlerRegistry{
 
 	public function __construct(){
 		$this->registerDefault(new ClosurePlayerNetworkHandler(static function(Closure $then, int $protocolId) : NetworkStackLatencyEntry{
+			if($protocolId < ProtocolInfo::PROTOCOL_1_20_0){
+				// Align legacy echoes (419 truncates to thousands) and accept scaled replies too.
+				$sent = mt_rand(1, 2147483647) * 1000;
+				return new NetworkStackLatencyEntry($sent, $then, alternate_timestamp: $sent * 1000);
+			}
 			$timestamp = mt_rand();
 			return new NetworkStackLatencyEntry($timestamp * ($protocolId >= ProtocolInfo::PROTOCOL_1_20_10 ? 1000000 : 1000), $then, $timestamp);
 		}));
